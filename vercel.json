@@ -1,11 +1,5 @@
 {
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
-  "framework": "vite",
-  "functions": {
-    "api/review.js": {
-      "runtime": "nodejs22.x",
-      "maxDuration": 60
-    }
-  }
+  "framework": "vite"
 }
