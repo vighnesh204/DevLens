@@ -1,72 +1,112 @@
-import { GoogleGenerativeAI } from '@google/generative-ai'
-import { buildReviewPrompt } from '../utils/promptBuilder'
-
 /**
- * Streams a code review from Gemini 1.5 Flash.
+ * Streams a code review from the secure /api/review serverless function.
+ * The Gemini API key never touches the browser — all SDK usage is server-side.
+ *
+ * Callback contract (unchanged from original):
+ *   onChunk(accumulated: string)  — called with full accumulated text on each chunk
+ *   onComplete(finalRaw: string)  — called once when the stream is finished
+ *   onError(error: Error)         — called on any failure
  *
  * @param {string} code - Source code to review
  * @param {string} language - Programming language identifier
- * @param {(chunk: string) => void} onChunk - Called with each streamed text chunk
- * @param {() => void} onComplete - Called when streaming finishes
- * @param {(error: Error) => void} onError - Called on error
+ * @param {(accumulated: string) => void} onChunk
+ * @param {(finalRaw: string) => void} onComplete
+ * @param {(error: Error) => void} onError
  * @returns {Promise<void>}
  */
 export async function streamCodeReview({ code, language, onChunk, onComplete, onError }) {
-  const apiKey = (import.meta.env.VITE_GEMINI_API_KEY || '').trim()
-  
-  if (!apiKey) {
-    onError(new Error('Gemini API key is missing. Please add VITE_GEMINI_API_KEY to your .env file.'))
-    return
-  }
-
+  // ── Client-side pre-validation (mirrors server checks for fast feedback) ──
   if (!code || code.trim().length < 5) {
     onError(new Error('Please paste some code to review.'))
     return
   }
 
+  // ── POST to serverless function ───────────────────────────────────────────
+  let response
   try {
-    console.log('[DevLens Debug] Key length:', import.meta.env.VITE_GEMINI_API_KEY ? import.meta.env.VITE_GEMINI_API_KEY.trim().length : 0);
-    const genAI = new GoogleGenerativeAI(apiKey)
-    const model = genAI.getGenerativeModel({ 
-      model: 'gemini-flash-latest',
-      generationConfig: {
-        temperature: 0.2,
-        topP: 0.8,
-        maxOutputTokens: 8192,
-      }
+    response = await fetch('/api/review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, language }),
     })
+  } catch (networkErr) {
+    onError(new Error('Network error: could not reach the review service. Please check your connection.'))
+    return
+  }
 
-    const prompt = buildReviewPrompt(code, language)
+  // ── Non-2xx: parse error JSON from server ─────────────────────────────────
+  if (!response.ok) {
+    let message = `Review service returned an error (${response.status}).`
+    try {
+      const body = await response.json()
+      if (body?.error) message = body.error
+    } catch (_) { /* response body may not be JSON */ }
+    onError(new Error(message))
+    return
+  }
 
-    const result = await model.generateContentStream(prompt)
+  // ── Read SSE stream ────────────────────────────────────────────────────────
+  // Server sends:  "data: <encodeURIComponent(chunk)>\n\n"
+  // Terminal:      "data: [DONE]\n\n"
+  // Error:         "data: [ERROR] <encodeURIComponent(message)>\n\n"
 
-    let accumulated = ''
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let accumulated = ''
 
-    for await (const chunk of result.stream) {
-      try {
-        const text = chunk.text()
-        if (text) {
-          accumulated += text
-          onChunk(accumulated)
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+
+      // SSE events are delimited by double newlines
+      const events = buffer.split('\n\n')
+      // Keep the last (possibly incomplete) segment in the buffer
+      buffer = events.pop() ?? ''
+
+      for (const event of events) {
+        const line = event.trim()
+        if (!line.startsWith('data: ')) continue
+
+        const payload = line.slice('data: '.length)
+
+        // ── Terminal signals ───────────────────────────────────────────
+        if (payload === '[DONE]') {
+          onComplete(accumulated)
+          return
         }
-      } catch (chunkErr) {
-        console.warn('[DevLens] Stream chunk skipped (possibly due to safety filter):', chunkErr)
+
+        if (payload.startsWith('[ERROR] ')) {
+          const message = decodeURIComponent(payload.slice('[ERROR] '.length))
+          onError(new Error(message))
+          return
+        }
+
+        // ── Normal chunk ───────────────────────────────────────────────
+        try {
+          const text = decodeURIComponent(payload)
+          if (text) {
+            accumulated += text
+            onChunk(accumulated)   // identical contract: pass full accumulated string
+          }
+        } catch (decodeErr) {
+          // Malformed URI component — skip chunk, same as original safety-filter handling
+          console.warn('[DevLens] Stream chunk decode skipped:', decodeErr)
+        }
       }
     }
 
-    onComplete(accumulated)
-  } catch (err) {
-    console.error('[DevLens] Gemini API error:', err)
-
-    if (err.message?.includes('API_KEY_INVALID') || err.message?.toLowerCase().includes('api key not valid') || err.status === 400) {
-      onError(new Error('Invalid API key. Please check your VITE_GEMINI_API_KEY in .env and ensure there are no extra quotes or spaces.'))
-    } else if (err.message?.includes('SAFETY')) {
-      onError(new Error('The code triggered a safety filter. Please try different content.'))
-    } else if (err.message?.includes('RESOURCE_EXHAUSTED') || err.status === 429) {
-      onError(new Error('API rate limit reached. Please wait a moment and try again.'))
-    } else {
-      onError(err)
+    // Stream closed without an explicit [DONE] signal (edge case: connection drop
+    // after all data was sent). Treat whatever we have as complete.
+    if (accumulated) {
+      onComplete(accumulated)
     }
+  } catch (streamErr) {
+    console.error('[DevLens] Stream read error:', streamErr)
+    onError(streamErr instanceof Error ? streamErr : new Error(String(streamErr)))
   }
 }
 

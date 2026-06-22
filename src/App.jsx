@@ -32,20 +32,16 @@ function AppContent() {
           DevLens — AI Code Reviewer · Built with Gemini 2.0 Flash · React · Monaco Editor
         </p>
         <p className="text-xs text-zinc-700 mt-1">
-          Add your{' '}
+          Powered by{' '}
           <a
             href="https://aistudio.google.com/app/apikey"
             target="_blank"
             rel="noopener noreferrer"
             className="text-violet-500/70 hover:text-violet-400 transition-colors underline underline-offset-2"
           >
-            Gemini API key
+            Google Gemini
           </a>
-          {' '}to{' '}
-          <code className="font-mono text-zinc-500 bg-surface-700 px-1 py-0.5 rounded text-[11px]">
-            .env
-          </code>
-          {' '}to activate
+          {' '}· API key secured server-side via Vercel
         </p>
       </footer>
     </AppLayout>
